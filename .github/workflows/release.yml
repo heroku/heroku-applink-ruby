@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    # Setting an explicit bash shell ensures GitHub Actions enables pipefail mode too, rather
+    # than only error on exit. This is important for UX since this workflow uses pipes. See:
+    # https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsshell
+    shell: bash
+
+jobs:
+  release:
+    name: Release
+    # Prevent accidentally performing a release from a branch other than `main`.
+    if: github.ref == 'refs/heads/main'
+    runs-on: pub-hk-ubuntu-24.04-ip
+    permissions:
+      contents: read
+      # Required for RubyGems trusted publishing.
+      id-token: write
+    steps:
+      - name: Get token for GH application (Linguist)
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: generate-token
+        with:
+          app-id: ${{ vars.LINGUIST_GH_APP_ID }}
+          private-key: ${{ secrets.LINGUIST_GH_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.generate-token.outputs.token }}
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1.345.0
+        with:
+          ruby-version: '4.0'
+
+      - name: Record new version
+        id: new-version
+        run: echo "version=$(ruby -r ./lib/heroku/applink/version -e 'puts Heroku::AppLink::VERSION')" >> "${GITHUB_OUTPUT}"
+
+      - name: Check GitHub release does not already exist
+        run: |
+          if gh release view "v${VERSION}" --json url --jq '.url'; then
+            echo "Aborting since a GitHub release already exists for ${VERSION}!" >&2
+            echo "If you are sure you want to recreate the release, delete the existing one first." >&2
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          VERSION: ${{ steps.new-version.outputs.version }}
+
+      - name: Extract changelog entry
+        id: changelog-entry
+        # See https://docs.github.com/en/actions/using-workflows/workflow-commands-for-github-actions#multiline-strings
+        run: |
+          CONTENT="$(awk -v heading="## [${VERSION}]" 'index($0, heading) == 1 {flag=1; next} /^## |^\[unreleased\]:/{flag=0} flag' CHANGELOG.md)"
+          if [[ -z "${CONTENT//[[:space:]]/}" ]]; then
+            echo "Aborting since CHANGELOG.md has no entry for ${VERSION}!" >&2
+            exit 1
+          fi
+          {
+            echo 'content<<CHANGELOG_END'
+            echo "${CONTENT}"
+            echo CHANGELOG_END
+          } >> "${GITHUB_OUTPUT}"
+        env:
+          VERSION: ${{ steps.new-version.outputs.version }}
+
+      - name: Build gem
+        run: gem build heroku-applink.gemspec
+
+      - name: Configure RubyGems credentials
+        uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+        with:
+          # Only needed for the first push, which creates the gem through a pending trusted publisher.
+          owner: ${{ vars.RUBYGEMS_OWNER_ID }}
+
+      - name: Publish gem
+        run: gem push "heroku-applink-${VERSION}.gem"
+        env:
+          VERSION: ${{ steps.new-version.outputs.version }}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          token: ${{ steps.generate-token.outputs.token }}
+          tag_name: v${{ steps.new-version.outputs.version }}
+          body: ${{ steps.changelog-entry.outputs.content }}
