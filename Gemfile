@@ -12,4 +12,4 @@ gemspec
 gem "minitest", "~> 6.0"
 gem "rake", "~> 13.4"
 gem "standard", "~> 1.57"
-gem "rubocop-minitest", "~> 0.41"
+gem "rubocop-minitest", "~> 0.42"
